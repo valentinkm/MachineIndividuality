@@ -387,6 +387,8 @@ where $y_{ijk}$ is the rating for word $i$, model $j$, and repetition $k$; $\mu$
 
 Models were fit using the BOBYQA optimizer (derivative calculations disabled), started from ANOVA moment estimates of the variance components. Each solution was then refined and verified as a minimum of the fitting criterion by parabolic interpolation along each parameter. Variance proportions were computed as the ratio of each component's variance to the total variance ($\sigma^2_\tau + \sigma^2_\beta + \sigma^2_\iota + \sigma^2_\epsilon$). For the aggregated dimensions reported in Fig. 1A, norms were grouped as follows: the five sensory norms into "Sensory Norms" and the two AoA norms into "Age of Acquisition"; all other norms formed singleton dimensions. The aggregated proportions are the arithmetic mean of the individual norm-level variance proportions within each group (not a pooled refit across the combined observations).
 
+Figure 1A shows the decomposition per model: for model $j$, Bias is the squared BLUP of its offset, Idiosyncrasy is the variance of its word-by-model BLUPs, and Trait and Residual are the global components, each divided by their sum. Percentages reported in the text are the global proportions.
+
 
 # Parametric Null Simulation {#sec-simulation}
 
