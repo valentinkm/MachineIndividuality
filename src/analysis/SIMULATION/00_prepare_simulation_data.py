@@ -32,8 +32,12 @@ def main():
     for f in glob.glob(os.path.join(OUTPUT_DIR, "*_sim_ready.csv")):
         os.remove(f)
 
-    # Get files
-    files = glob.glob(os.path.join(INPUT_DIR, "*_stochastic.csv"))
+    # Get files. Sorted by name: the null simulation assigns its random draws
+    # by row, so the row order of the files written here is part of the
+    # simulation. glob returns directory order, which differs between
+    # machines and file systems; unsorted, the same seeds gave different null
+    # data sets on different machines.
+    files = sorted(glob.glob(os.path.join(INPUT_DIR, "*_stochastic.csv")))
     # Exclude missing items
     files = [f for f in files if "missing_items" not in os.path.basename(f)]
     

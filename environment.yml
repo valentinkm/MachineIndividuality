@@ -14,7 +14,6 @@ name: mi_replication
 
 channels:
   - conda-forge
-  - defaults
 
 dependencies:
   # --- Python ---
@@ -35,9 +34,13 @@ dependencies:
   - openai>=1.0
 
   # --- R ---
+  # r-lme4 is pinned: an unpinned solve now selects lme4 2.x. 1.1_38 is what
+  # this file resolved to between Dec 2025 and Apr 2026 (its conda build also
+  # fixes r-matrix to 1.7_4). The exact builds used for the numbers of record
+  # are in conda-linux-64.lock; install from that file to reproduce them.
   - r-base=4.4.2
   - r-data.table>=1.15
-  - r-lme4>=1.1.35
+  - r-lme4=1.1_38
   - r-ggplot2>=3.5
   - r-dplyr>=1.1
   - r-tidyr>=1.3

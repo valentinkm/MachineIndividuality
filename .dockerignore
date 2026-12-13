@@ -1,0 +1,10 @@
+# Keep the build context to code and specs; data and results are mounted at run time.
+.git
+outputs
+data
+logs
+publication_plots
+supplementary
+*.csv.gz
+*.parquet
+*.rds

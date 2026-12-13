@@ -39,9 +39,21 @@
 #   --skip-sim    Skip step 8 (simulation)
 #   --skip-ext    Skip steps 5–7 (only run LMM core)
 #   --skip-pp     Skip step 0 (postprocessing; use existing clean data)
+#   --norms "A B" Restrict steps 1-3 and 8 to these norms (space-separated)
+#
+# Environment overrides (defaults are the values used on a 128-thread server;
+# lower them on a shared or smaller machine):
+#   LMM_WORKERS, RE_WORKERS, SIM_WORKERS, SIM_CORES, SIM_ITERS,
+#   EXT_WORKERS, SPEC_WORKERS
 # ============================================================
 
 set -e
+
+# One BLAS/OpenMP thread per process. Threaded BLAS changes floating-point
+# summation order between runs and machines, and the pipeline already runs
+# one process per norm. data.table is held to one thread for the same reason.
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+export R_DATATABLE_NUM_THREADS=1
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 export PYTHONPATH="$PROJECT_ROOT:$PYTHONPATH"
@@ -63,6 +75,7 @@ SKIP_LMM=false
 SKIP_SIM=false
 SKIP_EXT=false
 TEST_MODE=false
+NORMS_ARG=""
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -73,6 +86,8 @@ while [[ $# -gt 0 ]]; do
         --skip-sim) SKIP_SIM=true; shift ;;
         --skip-ext) SKIP_EXT=true; shift ;;
         --test)     TEST_MODE=true; shift ;;
+        --norms)    NORMS_ARG="$2"; shift 2 ;;
+        --help|-h)  awk 'NR>1 && /^[^#]/ {exit} NR>1 {sub(/^# ?/, ""); print}' "${BASH_SOURCE[0]}"; exit 0 ;;
         *)          echo "Unknown flag: $1"; exit 1 ;;
     esac
 done
@@ -107,13 +122,13 @@ if [ "$TEST_MODE" = true ]; then
     EXT_EXTRA_ARGS="--sample $TEST_MAX_WORDS --workers $EXT_WORKERS"
     SPEC_EXTRA_ARGS="--sample_n $TEST_MAX_WORDS --workers $SPEC_WORKERS"
 else
-    LMM_WORKERS=15
-    RE_WORKERS=14
-    SIM_WORKERS=14
-    SIM_CORES=2
-    SIM_ITERS=100
-    EXT_WORKERS=128
-    SPEC_WORKERS=128
+    LMM_WORKERS=${LMM_WORKERS:-15}
+    RE_WORKERS=${RE_WORKERS:-14}
+    SIM_WORKERS=${SIM_WORKERS:-14}
+    SIM_CORES=${SIM_CORES:-2}
+    SIM_ITERS=${SIM_ITERS:-100}
+    EXT_WORKERS=${EXT_WORKERS:-128}
+    SPEC_WORKERS=${SPEC_WORKERS:-128}
     # Read all norms from norm_scales.csv
     NORMS=$($PYTHON_CMD -c "\
 import pandas as pd; \
@@ -121,6 +136,12 @@ print('\n'.join(pd.read_csv('$NORM_SCALES')['norm'].unique().tolist()))")
     ARROW_EXTRA_ARGS=""
     EXT_EXTRA_ARGS="--workers $EXT_WORKERS"
     SPEC_EXTRA_ARGS="--workers $SPEC_WORKERS"
+fi
+
+# Optional restriction to a subset of norms (e.g. to re-check single fits)
+if [ -n "$NORMS_ARG" ]; then
+    NORMS=$(echo "$NORMS_ARG" | tr ' ' '\n')
+    ARROW_EXTRA_ARGS="$ARROW_EXTRA_ARGS --norms $NORMS_ARG"
 fi
 
 N_NORMS=$(echo "$NORMS" | wc -l | tr -d ' ')
@@ -156,7 +177,7 @@ run_step() {
 # STEP 0: Postprocessing (raw → clean CSVs)
 # ============================================================
 if run_step 0 "Postprocessing: raw → cleaned CSVs"; then
-    $PYTHON_CMD "$REPO_ROOT/src/analysis/postprocess_pipeline.py"
+    $PYTHON_CMD "$PROJECT_ROOT/src/analysis/postprocess_pipeline.py"
     echo "✅ Postprocessing complete."
 fi
 
@@ -175,14 +196,22 @@ if [ "$SKIP_LMM" = false ] && run_step 2 "LMM Variance Partitioning (parallel, $
     echo "Norms: $(echo "$NORMS" | tr '\n' ' ')"
     mkdir -p "$LMM_OUT"
 
-    echo "$NORMS" | xargs -n 1 -P $LMM_WORKERS -I {} bash -c '
+    # A fit that errors or fails its convergence check exits non-zero; the
+    # pipeline stops here instead of merging an incomplete or unverified set.
+    if ! echo "$NORMS" | xargs -n 1 -P $LMM_WORKERS -I {} bash -c '
         echo "  >> LMM: {}"
-        Rscript "'$LMM_DIR'/02_lmm_per_norm_full_server.R" --norm "{}" --output_dir "'$LMM_OUT'" \
-            > "'$LMM_OUT'/log_{}.txt" 2>&1 \
-            && echo "  ✅ Done: {}" \
-            || echo "  ❌ FAILED: {}  (see '$LMM_OUT'/log_{}.txt)"
-    '
-    echo "✅ All LMM runs completed."
+        if Rscript "'$LMM_DIR'/02_lmm_per_norm_full_server.R" --norm "{}" --output_dir "'$LMM_OUT'" \
+            > "'$LMM_OUT'/log_{}.txt" 2>&1; then
+            echo "  ✅ Done: {}"
+        else
+            echo "  ❌ FAILED: {}  (see '$LMM_OUT'/log_{}.txt)"
+            exit 1
+        fi
+    '; then
+        echo "❌ At least one LMM fit failed or did not pass its convergence check. Stopping."
+        exit 1
+    fi
+    echo "✅ All LMM runs completed and passed their convergence checks."
 fi
 
 # ============================================================
@@ -246,16 +275,22 @@ if [ "$SKIP_SIM" = false ] && run_step 8 "Parametric Null Simulation"; then
     echo ">> 8b  Run simulation ($N_NORMS norms × $SIM_CORES cores each, $SIM_ITERS iterations) ..."
     mkdir -p "$SIM_OUT/logs"
 
-    echo "$NORMS" | xargs -n 1 -P $SIM_WORKERS -I {} bash -c '
+    if ! echo "$NORMS" | xargs -n 1 -P $SIM_WORKERS -I {} bash -c '
         echo "  >> Simulation: {}"
-        LMM_OUTPUT_DIR="'$LMM_OUT'" Rscript "'$SIM_DIR'/01_parametric_null_simulation.R" \
+        if LMM_OUTPUT_DIR="'$LMM_OUT'" Rscript "'$SIM_DIR'/01_parametric_null_simulation.R" \
             --norm "{}" --n_sim '$SIM_ITERS' --n_cores '$SIM_CORES' \
             --input_dir "outputs/raw_behavior/model_norms_clean/stochastic" \
             --nrows -1 \
-            > "'$SIM_OUT'/logs/{}.log" 2>&1 \
-            && echo "  ✅ Sim done: {}" \
-            || echo "  ❌ Sim FAILED: {} (see '$SIM_OUT'/logs/{}.log)"
-    '
+            > "'$SIM_OUT'/logs/{}.log" 2>&1; then
+            echo "  ✅ Sim done: {}"
+        else
+            echo "  ❌ Sim FAILED: {} (see '$SIM_OUT'/logs/{}.log)"
+            exit 1
+        fi
+    '; then
+        echo "❌ At least one simulation was incomplete or contained unverified fits. Stopping."
+        exit 1
+    fi
     echo "✅ All simulations completed."
 
     echo ">> 8c  Aggregate simulation results ..."

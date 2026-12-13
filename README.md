@@ -7,7 +7,7 @@ Kriegmair, V. & Wulff, D. U. (2026). *Machine individuality: Separating genuine 
 
 This repository generates psycholinguistic word ratings from 10 open-weight LLMs across 14 norms and analyzes them using crossed random-effects variance decomposition to separate shared consensus (Trait), systematic directional model bias (Bias), and stimulus-specific model individuality (Idiosyncrasy) from stochastic noise (Residual).
 
-**Key result:** Model-specific idiosyncrasy accounts for 16.9% of variance on average (range: 4.8–34.0% across norms), robustly exceeding parametric null expectations. Cross-norm prediction analyses reveal these idiosyncrasies as coherent, model-specific semantic fingerprints (specificity ratios: 1.74–3.43).
+**Key result:** Model-specific idiosyncrasy accounts for 20.0% of variance on average (range: 11.0–35.2% across norms), robustly exceeding parametric null expectations. Cross-norm prediction analyses reveal these idiosyncrasies as coherent, model-specific semantic fingerprints (specificity ratios: 1.82–3.57).
 
 ## Repository Structure
 
@@ -16,10 +16,10 @@ This repository generates psycholinguistic word ratings from 10 open-weight LLMs
 | `src/psychnorms/` | Data generation: vLLM inference, prompt templates, model adapters |
 | `src/analysis/` | Full analysis pipeline (LMM variance partitioning, simulation, extension, specificity) orchestrated by `run_pipeline_server.sh` |
 | `src/slurm/` | SLURM job scripts for HPC submission |
-| `data/` | Human psycholinguistic norms and metadata |
+| `data/` | Human norms (`psychNorms.csv`); not in the repository, see [REPLICATION.md](REPLICATION.md) |
 | `resources/` | Vocabulary list (107,083 cue words) and norm scale definitions |
 | `supplementary/` | Supporting Information (Quarto source + rendered PDF) |
-| `publication_plots/` | Final figures and tables (PDF) |
+| `publication_plots/` | Final figures and tables (PDF), written by the pipeline (gitignored) |
 | `outputs/` | Generated data and analysis results (gitignored) |
 
 ## Models
@@ -60,65 +60,7 @@ All norms are drawn from the [psychNorms](https://arxiv.org/abs/2412.04936) meta
 
 ## Replication
 
-### Prerequisites
-
-```bash
-# Install environment
-micromamba create -f environment.yml
-micromamba activate mi_replication
-```
-
-### Step 1: Data Generation
-
-> **Note:** This step requires a CUDA-capable GPU with vLLM installed. The raw behavioral data of all models is available on OSF: [10.17605/OSF.IO/T9S3M](https://doi.org/10.17605/OSF.IO/T9S3M).
-
-```bash
-# Deterministic (T=0, 1 rep per cue×norm)
-PYTHONPATH=. python -m psychnorms.generate --model qwen32b --temperature 0.0
-
-# Stochastic (T=1.0, 5 reps per cue×norm)
-PYTHONPATH=. python -m psychnorms.generate --model qwen32b --temperature 1.0 --repetitions 5
-
-# Or submit all models via SLURM
-./src/slurm/submit_all_models.sh
-```
-
-### Step 2: Analysis Pipeline
-
-The full analysis pipeline is orchestrated by `src/analysis/run_pipeline_server.sh`:
-
-```bash
-# Full pipeline (Steps 0–8)
-bash src/analysis/run_pipeline_server.sh
-
-# Quick test (2 norms, 1000 words — verifies full pipeline in minutes)
-bash src/analysis/run_pipeline_server.sh --test
-
-# Resume from a specific step (e.g., skip postprocessing)
-bash src/analysis/run_pipeline_server.sh --start 1
-
-# Run only LMM core (skip extension/specificity/figure)
-bash src/analysis/run_pipeline_server.sh --skip-ext
-```
-
-**Pipeline steps:**
-
-| Step | Script | Description |
-|------|--------|-------------|
-| 0 | `postprocess_pipeline.py` | Clean raw CSVs → stochastic/deterministic splits |
-| 1 | `LMM/01_prepare_arrow_shards.py` | Shard clean CSVs → per-norm Parquet files |
-| 2 | `LMM/02_lmm_per_norm_full_server.R` | Fit crossed random-effects model per norm |
-| 3 | `LMM/03_plot_variance_partitioning.R` + `04_extract_random_effects.R` | Merge per-norm results, extract BLUPs |
-| 4 | `LMM/05_test_bias_consistency.R` | Test bias consistency across norms |
-| 5 | `EXTENSION/01_human_alignment.py` | Human correlation + mode analysis |
-| 6 | `SPECIFICITY/01_inter_norm_predictability.py` | Ridge regression specificity ratios |
-| 7 | `LMM/06_combined_figure_publication.R` | Generate Figure 1 (Panel A + B) + summary tables |
-| 8 | `SIMULATION/` | Parametric null simulation (N=100 bootstrap) |
-
-### Step 3: Publication Figure
-
-After the pipeline completes, the publication figure is at:
-- `publication_plots/figure1_combined_short.pdf`
+Instructions for reproducing the results are in [REPLICATION.md](REPLICATION.md). It covers the software environment and Docker image, the data the pipeline needs, the pipeline steps including the null simulation, and how closely repeated runs agree.
 
 ## Citation
 

@@ -12,6 +12,10 @@ suppressPackageStartupMessages({
     library(lme4)
 })
 
+# Shared fitting routine (moment start, BOBYQA, refinement + convergence check)
+SCRIPT_DIR <- dirname(sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE)[1]))
+source(file.path(SCRIPT_DIR, "lmm_fit.R"))
+
 # Parse Args
 args <- commandArgs(trailingOnly = TRUE)
 target_norm <- NULL
@@ -115,15 +119,24 @@ tryCatch(
     {
         start_time <- Sys.time()
 
-        # Fit Model
-        # Note: On full data (~1M rows), this might take 10-20 mins.
-        # Optimizer: bobyqa is usually robust.
-        # Calculation of calc.derivs=FALSE speeds up the end phase if we don't need strict convergence diagnostics.
-        model <- lmer(rating_val ~ 1 + (1 | word) + (1 | model) + (1 | word:model),
-            data = full_data,
-            control = lmerControl(optimizer = "bobyqa", calc.derivs = FALSE)
+        # Fit Model (REML, BOBYQA). fit_crossed_reml() supplies moment-estimate
+        # starting values and verifies the solution; see lmm_fit.R for why a
+        # plain lmer() call is not reliable on data of this size.
+        fit <- fit_crossed_reml(rating_val ~ 1 + (1 | word) + (1 | model) + (1 | word:model),
+            data = full_data, data_name = "full_data"
         )
+        model <- fit$model
         message(paste("  Fit complete in", round(difftime(Sys.time(), start_time, units = "secs"), 2), "s"))
+
+        # Convergence diagnostics are always written; a fit that fails them
+        # produces no result files and a non-zero exit status.
+        file_check <- file.path(OUTPUT_DIR, paste0("fitcheck_", target_norm, ".csv"))
+        fwrite(cbind(data.table(norm = target_norm), fit$checks), file_check)
+        if (!isTRUE(fit$checks$converged)) {
+            stop(paste0("convergence check failed for ", target_norm, ": ", fit$checks$message,
+                " (diagnostics in ", file_check, ")"))
+        }
+        message(paste("  Convergence check passed; diagnostics in", file_check))
 
         # Extract Global Components
         vc <- as.data.frame(VarCorr(model))

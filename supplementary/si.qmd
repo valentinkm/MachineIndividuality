@@ -36,8 +36,10 @@ execute:
 
 We selected 10 open-weight large language models spanning a broad range of
 architectural implementations and parameter scales. All models are
-instruction-tuned variants; they were accessed via offline vLLM inference on
-NVIDIA H200 GPUs (141 GB HBM each).
+instruction-tuned variants. They were run with vLLM on NVIDIA H200 GPUs
+(141 GB HBM each) of the MPCDF DAIS cluster by two routes:
+OpenAI-compatible endpoints and offline inference. Ratings from both
+routes were pooled (@sec-data).
 
 **Qwen3-32B** (Alibaba; 32B parameters; `Qwen/Qwen3-32B`). Dense transformer.
 Qwen3 dense models ship with seamless switching between thinking and
@@ -59,9 +61,9 @@ mitigate transient vLLM engine errors (max 5 retries, initial backoff 2 s).
 **gpt-oss-20b** (OpenAI; 21B total / 3.6B active parameters;
 `openai/gpt-oss-20b`). Mixture-of-experts transformer, shipped with native
 MXFP4 quantization on the MoE weights (BF16 elsewhere). The smallest model in
-the sample by active parameter count. Configured with low reasoning effort to
-ensure direct numeric responses rather than extended chain-of-thought
-reasoning.
+the sample by active parameter count. Requests to the endpoints specified low
+reasoning effort; offline generations used the chat template's default
+(medium).
 
 **gpt-oss-120b** (OpenAI; 117B total / 5.1B active parameters;
 `openai/gpt-oss-120b`). Larger variant of the OpenAI open-weight family,
@@ -86,7 +88,7 @@ always active).
 transformer trained with a synthetic-data curriculum; the smallest model in
 the sample by total parameter count.
 
-Models were selected to sample broadly along three axes: (a) organization (7 distinct providers), (b) architecture (dense transformers, mixture-of-experts, and hybrid state-space models), and (c) parameter scale (9B–235B total parameters, 9B–120B active parameters). The sample deliberately favors recent releases over established families (e.g., Llama) to capture the current frontier of open-weight model diversity.
+Models were selected to sample broadly along three axes: (a) organization (8 distinct providers), (b) architecture (dense transformers, mixture-of-experts, and hybrid state-space models), and (c) parameter scale (14B–235B total parameters, 3.6B–34B active parameters). The sample deliberately favors recent releases over established families (e.g., Llama) to capture the current frontier of open-weight model diversity.
 
 
 # Psycholinguistic Norms {#sec-norms}
@@ -346,11 +348,11 @@ Rating:
 
 ## Prompting and generation procedure
 
-Each rating was elicited as a single-turn, zero-shot conversation: the prompt template (@sec-prompts) was formatted with the target word and sent as a user message to the model's chat endpoint. Each model was deployed using the vLLM offline inference engine on NVIDIA H200 GPUs (141 GB HBM each) on the MPCDF DAIS cluster.
+Each rating was elicited as a single-turn, zero-shot conversation: the prompt template (@sec-prompts) was formatted with the target word and sent as a user message to the model's chat endpoint. Each model was deployed with vLLM on NVIDIA H200 GPUs (141 GB HBM each) on the MPCDF DAIS cluster, either behind an OpenAI-compatible endpoint or through the offline inference engine. Ratings from both routes were pooled before the repetition cap (`Section~\ref{postprocessing-and-exclusion}`{=latex}).
 
-**Generation parameters.** All models shared the following default parameters: a maximum of 256 output tokens and a newline stop sequence (remaining vLLM defaults: top-$p$ = 1.0, repetition penalty = 1.0, context window capped at 4,096 tokens, GPU memory utilization = 0.90). The two GPT-OSS models used an extended output limit of 4,096 tokens to accommodate their internal reasoning chain before the final numeric answer. For stochastic ratings, temperature was set to $T = 1.0$ with 5 independent repetitions per cue word; for deterministic ratings, $T = 0$ with a single repetition. Two Qwen models additionally disabled internal thinking via a chat template override to suppress chain-of-thought tokens.
+**Generation parameters.** All models shared the following default parameters: a maximum of 256 output tokens and a newline stop sequence (remaining vLLM defaults: top-$p$ = 1.0, repetition penalty = 1.0, context window capped at 4,096 tokens, GPU memory utilization = 0.90). The two GPT-OSS models used an extended output limit of 4,096 tokens and no stop sequence, to accommodate their internal reasoning chain before the final numeric answer. For stochastic ratings, temperature was set to $T = 1.0$ with 5 independent repetitions per cue word; for deterministic ratings, $T = 0$ with a single repetition. Two Qwen models additionally disabled internal thinking via a chat template override to suppress chain-of-thought tokens.
 
-**Response parsing.** Raw model outputs were cleaned by a model-specific adapter: any internal thinking blocks were stripped (Qwen models), and the leading numeric value was extracted via regex. Responses that could not be parsed to a valid number were marked as unparseable.
+**Response parsing.** Raw model outputs were cleaned by a model-specific adapter: any internal thinking blocks were stripped (Qwen models), and the first numeric value in the response was extracted via regex. This provisional value was used only to decide whether a response entered the retry stages below; the ratings that were analysed were extracted in postprocessing (see Postprocessing and exclusion). Responses without a numeric value were marked as unparseable.
 
 **Multi-stage retry logic.** Failed responses underwent up to 3 retry attempts across 4 sequential stages:
 
@@ -364,13 +366,13 @@ Each rating was elicited as a single-turn, zero-shot conversation: the prompt te
 
 Raw model outputs were postprocessed by a unified pipeline:
 
-1. **Rating extraction.** Free-form text responses were parsed to extract the leading numeric value. Responses that could not be parsed to a valid number were marked as invalid.
+1. **Rating extraction.** One rule was applied to all models and both conditions. The rating was the number that the response stated as its answer: the number at the start of the response, or, where the response did not begin with a number, the number of its last explicit statement of an answer (a labelled answer such as 'Answer: 4', a first-person statement such as 'I would rate it as 0', or a number that closed the response). For responses in the GPT-OSS channel format, only the final channel was read, so that numbers in the reasoning text did not count; a response whose reasoning ended without a final channel was invalid. Responses that stated no answer, or that began with one number and later stated a different one, were invalid. No number was taken from elsewhere in the text, and numbers were read as written. A response that expressed reservations but then stated a number was retained with that number.
 2. **Scale validation.** Extracted ratings were validated against each norm's defined scale. Out-of-range values were flagged as outliers.
 3. **Bipolar valence combination.** For the valence norm, the positive rating (0–3) minus the negative rating (0–3) was computed per (model, word, repetition) pair, yielding a single bipolar score in [−3, +3].
-4. **Repetition cap.** Stochastic repetitions were capped at 5 per (model, norm, word) tuple.
+4. **Repetition cap.** Stochastic repetitions were capped at the first 5 valid ratings per (model, norm, word) tuple.
 5. **Effective validity.** An observation was marked as effectively valid if it was parseable, within scale, and not flagged by any prior exclusion step.
 
-After exclusion, the overall invalid/outlier rate was low (<3% per norm, mean <0.5%), and approximately 5.4 million valid observations per norm entered the LMM analysis (~74.9 million total across 14 norms).
+After exclusion, 0.5% of the expected ratings had no valid rating on average across norms, and at most 3.2% (gustatory). Missing ratings were concentrated in Phi-4, which had no valid rating for 31.8% of the expected gustatory, 12.9% of the auditory, 12.7% of the olfactory and 8.8% of the haptic ratings. Each mixed model included the words with at least one valid rating from all 10 models (98,653 to 107,082 of the 107,083 words per norm), giving 4.8 to 5.4 million valid observations per norm (5.3 million on average; ~73.7 million in total across 14 norms).
 
 
 # Variance Decomposition — Model Specification {#sec-lmm}
@@ -383,7 +385,7 @@ $$
 
 where $y_{ijk}$ is the rating for word $i$, model $j$, and repetition $k$; $\mu$ is the grand mean; $\tau_i \sim \mathcal{N}(0, \sigma^2_\tau)$ captures shared consensus across models (Trait); $\beta_j \sim \mathcal{N}(0, \sigma^2_\beta)$ captures systematic directional model bias (Bias); $\iota_{ij} \sim \mathcal{N}(0, \sigma^2_\iota)$ captures the word×model interaction (Idiosyncrasy); and $\epsilon_{ijk} \sim \mathcal{N}(0, \sigma^2_\epsilon)$ is residual noise.
 
-Models were fit using the BOBYQA optimizer (lme4 defaults; derivative calculations disabled). Variance proportions were computed as the ratio of each component's variance to the total variance ($\sigma^2_\tau + \sigma^2_\beta + \sigma^2_\iota + \sigma^2_\epsilon$). For the aggregated dimensions reported in Fig. 1A, norms were grouped as follows: the five sensory norms into "Sensory Norms" and the two AoA norms into "Age of Acquisition"; all other norms formed singleton dimensions. The aggregated proportions are the arithmetic mean of the individual norm-level variance proportions within each group (not a pooled refit across the combined observations).
+Models were fit using the BOBYQA optimizer (derivative calculations disabled), started from ANOVA moment estimates of the variance components. Each solution was then refined and verified as a minimum of the fitting criterion by parabolic interpolation along each parameter. Variance proportions were computed as the ratio of each component's variance to the total variance ($\sigma^2_\tau + \sigma^2_\beta + \sigma^2_\iota + \sigma^2_\epsilon$). For the aggregated dimensions reported in Fig. 1A, norms were grouped as follows: the five sensory norms into "Sensory Norms" and the two AoA norms into "Age of Acquisition"; all other norms formed singleton dimensions. The aggregated proportions are the arithmetic mean of the individual norm-level variance proportions within each group (not a pooled refit across the combined observations).
 
 
 # Parametric Null Simulation {#sec-simulation}
@@ -395,9 +397,9 @@ To test whether the observed idiosyncrasy variance $\sigma^2_\iota$ exceeds what
 3. Re-fit the full model (including the interaction term $\iota_{ij}$) to the simulated data.
 4. Recorded the spurious interaction variance $\sigma^2_{\iota,\text{null}}$.
 
-The $p$-value for each norm is the proportion of null iterations where $\sigma^2_{\iota,\text{null}} \geq \sigma^2_{\iota,\text{observed}}$.
+The $p$-value for each norm is $(k + 1)/(N + 1)$, where $k$ is the number of null iterations with $\sigma^2_{\iota,\text{null}} \geq \sigma^2_{\iota,\text{observed}}$.
 
-Each simulation iteration was run on the full dataset (~5.4M observations per norm across 10 models), preserving the complete crossed design without subsampling. Simulations were parallelized across norms (14 concurrent workers, 2 cores each) on a 128-core, 500 GB RAM Linux server.
+Each simulation iteration was run on the full dataset (~5.3M observations per norm across 10 models), preserving the complete crossed design without subsampling. Simulations were parallelized across norms (14 concurrent workers, 2 cores each) on a 128-core, 500 GB RAM Linux server.
 
 
 # Cross-Norm Specificity {#sec-specificity}
@@ -414,7 +416,7 @@ A Specificity Ratio > 1 indicates that a model's deviations on one dimension are
 
 The shared vocabulary for the Ridge regression was determined per model as the intersection of word sets across all 14 norms' BLUP files (i.e., words for which valid BLUPs were available on every norm for that model).
 
-To prevent BLAS multi-threading from interfering with the outer parallelization loop, all threads were pinned to a single core per worker.
+To prevent BLAS multi-threading from interfering with the outer parallelization loop, BLAS and OpenMP were limited to one thread per worker.
 
 
 # Human Correlation {#sec-human}
@@ -434,7 +436,7 @@ For each (model, norm) pair, we computed Pearson correlations against published 
 
 ## Data generation
 
-Models were deployed via offline vLLM inference on the DAIS cluster at the Max Planck Computing and Data Facility (MPCDF). Each node is equipped with 8 NVIDIA H200 GPUs (141 GB HBM each), 96 CPU cores, and 2 TB RAM.
+Models were deployed with vLLM on the DAIS cluster at the Max Planck Computing and Data Facility (MPCDF). Each node is equipped with 8 NVIDIA H200 GPUs (141 GB HBM each), 96 CPU cores, and 2 TB RAM.
 
 ## Analysis pipeline
 

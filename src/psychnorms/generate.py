@@ -270,7 +270,7 @@ def run_offline(
 
     import glob as _glob
 
-    # Filename patterns (same as postprocess.py)
+    # Filename patterns of the raw output files
     _SHARD_RE = re.compile(
         r"(.+?)_(?:vllm|hf|mock)_batched(_hitemp)?_shard(\d+)of(\d+)\.csv"
     )

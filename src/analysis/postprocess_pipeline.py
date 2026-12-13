@@ -1,24 +1,39 @@
 #!/usr/bin/env python3
 """
-03_postprocess_pipeline.py — Data Postprocessing (Pipeline Step 0)
+postprocess_pipeline.py — Data Postprocessing (Pipeline Step 0)
 
 Merges and cleans raw model norm CSVs into analysis-ready datasets.
 
 Operations:
   1. Merge per-model raw CSV files (handles sharded, full-run, and offline formats)
-  2. Parse and validate ratings against norm-specific scales (resources/norm_scales.csv)
+  2. Extract the rating of every row from its response text (rating_extraction.py)
+     and validate it against the norm-specific scale (resources/norm_scales.csv)
   3. Combine bipolar valence (positive - negative) into a single valence_mohammad score
-  4. Cap stochastic repetitions at 5 per (model, norm, word)
-  5. Flag outliers (out-of-scale ratings) and compute is_effective_valid
+  4. Flag outliers (out-of-scale ratings), compute is_effective_valid and give
+     every row without a valid rating its reason (invalid_reason)
+  5. Cap stochastic repetitions at 5 valid ratings per (model, norm, word)
   6. Split into stochastic/ (T=1.0) and deterministic/ (T=0) subdirectories
 
 Inputs:  outputs/raw_behavior/model_norms/*.csv
 Outputs: outputs/raw_behavior/model_norms_clean/{stochastic,deterministic}/*.csv
-Report:  outputs/postprocessing_report.txt
+Report:  outputs/postprocessing_report.txt, outputs/postprocessing_invalid_reasons.csv
+
+Columns of the cleaned files (OUTPUT_COLUMNS):
+  model_key ... temperature   the fields of the raw row as the generation code
+                              stored them.  cleaned_rating is the number that
+                              was parsed at generation time; it is not used.
+                              endpoint_url is written empty.
+  attempt_type                zero_shot or the retry stage of the row
+  num_count, is_verbose       number of numbers in raw_response, and whether > 1
+  rating_val                  the rating: the number the response states
+                              (for valence_mohammad: positive minus negative)
+  is_outlier                  rating_val is not on the scale of the norm
+  is_effective_valid          the row has a rating on the scale
+  invalid_reason              empty for valid rows, otherwise one of INVALID_REASONS
+  model                       model name (from the file name)
 
 Usage:
-    python src/analysis/03_postprocess_pipeline.py
-    # or via module: python -m psychnorms.postprocess
+    python src/analysis/postprocess_pipeline.py
 """
 
 import pandas as pd
@@ -27,9 +42,11 @@ import os
 import re
 import sys
 import csv as csv_mod
-import numpy as np
 from collections import defaultdict
 import datetime
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from rating_extraction import extract_rating, REASONS, FINAL_MARKER  # noqa: E402
 
 # --- Configuration ---
 RAW_DATA_DIR = "outputs/raw_behavior/model_norms"
@@ -38,6 +55,19 @@ RESOURCE_DIR = "resources"
 VOCAB_FILE = os.path.join(RESOURCE_DIR, "psychNorms_vocab.csv")
 SCALE_FILE = os.path.join(RESOURCE_DIR, "norm_scales.csv")
 REPORT_FILE = "outputs/postprocessing_report.txt"
+REASONS_FILE = "outputs/postprocessing_invalid_reasons.csv"
+
+# Why a row has no valid rating: the reasons of extract_rating, and a rating
+# that is not on the scale of its norm
+INVALID_REASONS = REASONS + ('out_of_scale',)
+
+# Columns of every cleaned file, in this order
+OUTPUT_COLUMNS = [
+    'model_key', 'backend', 'endpoint_url', 'norm', 'word', 'raw_response',
+    'cleaned_text', 'cleaned_rating', 'temperature', 'attempt_type',
+    'num_count', 'is_verbose', 'rating_val', 'is_outlier', 'is_effective_valid',
+    'invalid_reason', 'model',
+]
 
 # Regex for parsing filenames - multiple patterns for different source types
 # Pattern 1: Sharded batched files (legacy API runs)
@@ -52,45 +82,171 @@ BATCHED_PATTERN = re.compile(r"(.+?)_(?:vllm|hf|mock)_batched(_hitemp)?\.csv")
 # Examples: falcon_h1_34b_it_offline_temp0.0.csv, phi_4_offline_temp1.0.csv
 OFFLINE_PATTERN = re.compile(r"(.+?)_offline_temp(\d+\.\d+)\.csv")
 
-# Attempt type mapping: offline files store as integer 0-4, batched files as strings
+# Attempt type mapping: offline files store the attempt as a code 0-4, batched files as a label
 ATTEMPT_CODE_MAP = {
     '0': 'zero_shot', '1': 'retry_s1_scale', '2': 'retry_s2_parse',
     '3': 'retry_s3_temp', '4': 'retry_s4_refusal',
 }
 ATTEMPT_CODE_MAP_FLOAT = {float(k): v for k, v in ATTEMPT_CODE_MAP.items()}
+ATTEMPT_LABELS = set(ATTEMPT_CODE_MAP.values())
+
+# --- Raw row layouts ---
+# The generation code changed the number of columns it writes twice, and it
+# appends to existing files without rewriting their header.  A raw file can
+# therefore hold rows of several layouts under one header.  The first eight
+# fields are the same in every layout:
+#   model_key, backend, endpoint_url, norm, word, raw_response, cleaned_text, cleaned_rating
+# The layouts differ in the fields that follow (the "tail"):
+#   T9    temperature                       (9 fields)
+#   T10c  temperature, attempt code 0-4     (10 fields)
+#   T10l  temperature, attempt label        (10 fields)
+#   T11   temperature, attempt code, label  (11 fields)
+# These are all layouts that occur in the raw files of the paper (inventory of
+# all rows, December 2026).  A field is written with csv quoting, so a comma
+# inside a response does not add fields; no row with additional fields occurs.
+BASE_HEADER = ['model_key', 'backend', 'endpoint_url', 'norm', 'word',
+               'raw_response', 'cleaned_text', 'cleaned_rating', 'temperature']
+# Layouts allowed under each header, by the header's last column
+EXPECTED_LAYOUTS = {
+    'temperature':   ('T9', 'T10c', 'T11'),   # 9-column header (offline files)
+    'retry_attempt': ('T10c', 'T11'),         # 10-column header (offline files)
+    'attempt_type':  ('T10l',),               # 10-column header (endpoint files)
+}
+TEMPERATURE_RE = re.compile(r'^\d+\.\d+$')
+UNRECOGNISED_ROWS_FILE = "outputs/postprocessing_unrecognised_rows.csv"
+# Rows that fit no known layout, collected over all files of a run
+UNRECOGNISED_ROWS = []
+
+
+def classify_raw_row(row):
+    """
+    Name the layout of one raw row (a list of fields as returned by csv.reader).
+
+    Returns one of 'T9', 'T10c', 'T10l', 'T11', or None if the row fits none
+    of them.  The decision uses the number of fields and the tail together:
+    the temperature is always written with a decimal point (e.g. 1.0), the
+    attempt code never is (0-4), and the label is one of five fixed strings,
+    so the four layouts cannot be mistaken for one another.
+    """
+    n = len(row)
+    if n == 11:
+        if (row[10] in ATTEMPT_LABELS and row[9] in ATTEMPT_CODE_MAP
+                and ATTEMPT_CODE_MAP[row[9]] == row[10]
+                and TEMPERATURE_RE.match(row[8])):
+            return 'T11'
+    elif n == 10:
+        if TEMPERATURE_RE.match(row[8]):
+            if row[9] in ATTEMPT_CODE_MAP:
+                return 'T10c'
+            if row[9] in ATTEMPT_LABELS:
+                return 'T10l'
+    elif n == 9:
+        if TEMPERATURE_RE.match(row[8]):
+            return 'T9'
+    return None
+
+
+def scan_raw_layouts(filepath, header):
+    """
+    Read every row of a raw file with csv.reader and classify its layout.
+
+    Returns (counts, long_rows, unrecognised):
+      counts        {(n_fields, layout or None): number of rows}
+      long_rows     rows of layout T11 under the 9-column header, mapped to
+                    their columns.  pandas cannot read these together with
+                    the 9- and 10-field rows of the same file (Pass 1 of
+                    read_raw_csv_robust skips them), so they are returned here.
+      unrecognised  rows that fit no layout allowed under this header, as
+                    dicts with file, line, n_fields and the row text.
+    Nothing is guessed: a row is either mapped by its layout or listed.
+    """
+    expected = EXPECTED_LAYOUTS.get(header[-1]) if header else None
+    if expected is None or header[:len(BASE_HEADER)] != BASE_HEADER:
+        raise ValueError(f"{filepath}: unknown header {header}")
+    n_cols = len(header)
+    counts = defaultdict(int)
+    long_rows = []
+    unrecognised = []
+    with open(filepath) as f:
+        reader = csv_mod.reader(f)
+        next(reader)  # skip header
+        line = reader.line_num
+        for row in reader:
+            first_line = line + 1
+            line = reader.line_num
+            layout = classify_raw_row(row)
+            if layout not in expected:
+                layout = None
+            counts[(len(row), layout)] += 1
+            if layout is None:
+                unrecognised.append({
+                    'file': os.path.basename(filepath), 'line': first_line,
+                    'n_fields': len(row), 'row': csv_row_text(row),
+                })
+            elif layout == 'T11' and n_cols == 9:
+                data = dict(zip(header, row[:9]))
+                data['attempt_type'] = row[10]
+                long_rows.append(data)
+    return counts, long_rows, unrecognised
+
+
+def csv_row_text(row, max_len=2000):
+    """One raw row as a single line of text for the list of unrecognised rows."""
+    text = ' | '.join(row).replace('\n', '\\n')
+    return text if len(text) <= max_len else text[:max_len] + f' ...[{len(text)} characters]'
 
 
 def read_raw_csv_robust(filepath):
     """
-    Read a raw CSV file, recovering rows silently dropped by pd.read_csv.
+    Read a raw CSV file whose rows can have several layouts (see "Raw row
+    layouts" above) and return one row per raw row with the columns of
+    BASE_HEADER plus attempt_type.  In every layout attempt_type is the label
+    of the row's attempt: the label itself where the row has one, the label of
+    its attempt code otherwise, and 'zero_shot' for rows without either (T9).
 
-    Problem: offline generation files sometimes have rows with an extra
-    attempt_type column (integer 0-4) appended mid-run without updating
-    the 9-column header.  Standard pd.read_csv drops these rows because
-    they have more fields than the header declares.
+    Endpoint files (header ends in attempt_type) have one layout, T10l, and
+    are read with pd.read_csv.
 
-    Additionally, some raw_response fields contain unquoted commas,
-    producing 11-field rows that are also dropped.
+    Offline files are read in two passes:
+      Pass 1 — pd.read_csv with one column more than the header declares.
+               Under the 9-column header this reads T9 and T10c rows, under
+               the 10-column header T10c and T11 rows.
+      Pass 2 — T11 rows under the 9-column header have two fields more than
+               the header and are skipped by Pass 1.  They are taken from the
+               csv.reader scan and appended after the Pass 1 rows.
 
-    Strategy:
-      Pass 1 — pd.read_csv with a 10-column schema to capture both
-               9-field rows (attempt_type = NaN → 'zero_shot') and
-               10-field rows (attempt_type = 0-4 → mapped to label).
-      Pass 2 — csv.reader scan to reconstruct 11+-field rows by
-               rejoining the split raw_response from the middle fields.
+    Every row is classified by scan_raw_layouts.  A row that fits no layout
+    allowed under the file's header is not used: it is counted, printed and
+    written to UNRECOGNISED_ROWS_FILE.  If such a row has few enough fields
+    for pandas to have read it in Pass 1, the function raises instead,
+    because the row cannot be told apart from good rows afterwards.
     """
     # Read header to determine schema
     with open(filepath) as f:
         reader = csv_mod.reader(f)
         header = next(reader)
 
+    counts, long_rows, unrecognised = scan_raw_layouts(filepath, header)
+    n_rows = sum(counts.values())
+    if unrecognised:
+        UNRECOGNISED_ROWS.extend(unrecognised)
+        print(f"    WARNING: {len(unrecognised):,} rows fit no known layout and are not used"
+              f" (first at line {unrecognised[0]['line']:,}); see {UNRECOGNISED_ROWS_FILE}")
+
     # If attempt_type is already in the header (batched/API files), read normally
     if 'attempt_type' in header:
-        return pd.read_csv(filepath, low_memory=False)
+        if unrecognised:
+            raise ValueError(
+                f"{filepath}: {len(unrecognised):,} rows do not have the layout of the header"
+                f" (first at line {unrecognised[0]['line']:,})")
+        df = pd.read_csv(filepath, low_memory=False)
+        if len(df) != n_rows:
+            raise ValueError(f"{filepath}: pandas read {len(df):,} rows, csv.reader {n_rows:,}")
+        return df
 
-    n_cols = len(header)  # expected: 9
+    n_cols = len(header)  # 9, or 10 with retry_attempt
 
-    # --- Pass 1: pandas with extended 10-column schema ---
+    # --- Pass 1: pandas with one more column than the header ---
     extended_header = header + ['_attempt_code']
     df = pd.read_csv(
         filepath,
@@ -102,54 +258,62 @@ def read_raw_csv_robust(filepath):
     )
     n_pass1 = len(df)
 
-    # Map numeric attempt codes to string labels; NaN (9-field rows) → zero_shot
-    df['attempt_type'] = df['_attempt_code'].map(ATTEMPT_CODE_MAP_FLOAT).fillna('zero_shot')
-    df.drop(columns=['_attempt_code'], inplace=True)
+    # Pass 1 must have read exactly the rows with at most n_cols + 1 fields,
+    # and all of them must have a known layout
+    n_short = sum(c for (n, _), c in counts.items() if n <= n_cols + 1)
+    n_short_unrecognised = sum(c for (n, lay), c in counts.items() if n <= n_cols + 1 and lay is None)
+    if n_pass1 != n_short:
+        raise ValueError(f"{filepath}: pandas read {n_pass1:,} rows in Pass 1,"
+                         f" csv.reader finds {n_short:,} rows with at most {n_cols + 1} fields")
+    if n_short_unrecognised:
+        raise ValueError(f"{filepath}: {n_short_unrecognised:,} rows with at most {n_cols + 1} fields"
+                         f" fit no known layout; they cannot be separated from the rows read in Pass 1")
 
-    # --- Quick check: any rows skipped? ---
-    with open(filepath, 'rb') as f:
-        n_file_lines = sum(1 for _ in f) - 1  # physical lines minus header
-    if n_file_lines <= n_pass1:
-        return df  # all rows captured
+    # The attempt code is the tenth field: the extra column under the 9-column
+    # header (missing in T9 rows → zero_shot), retry_attempt under the other
+    code_column = 'retry_attempt' if 'retry_attempt' in header else '_attempt_code'
+    df['attempt_type'] = pd.to_numeric(df[code_column]).map(ATTEMPT_CODE_MAP_FLOAT).fillna('zero_shot')
+    df = df[BASE_HEADER + ['attempt_type']]
 
-    # --- Pass 2: recover rows with >10 fields via csv.reader ---
-    recovered = []
-    with open(filepath) as f:
-        reader = csv_mod.reader(f)
-        next(reader)  # skip header
-        for row in reader:
-            n = len(row)
-            if n <= n_cols + 1:
-                continue  # already captured by Pass 1
+    # --- Pass 2: append the T11 rows of 9-column-header files ---
+    n_long = len(long_rows)
+    if long_rows:
+        df = pd.concat([df, pd.DataFrame(long_rows)], ignore_index=True)
 
-            # Determine tail structure
-            has_attempt = row[-1] in ATTEMPT_CODE_MAP
-            n_tail = 4 if has_attempt else 3  # cleaned_text, cleaned_rating, temp[, attempt]
-            n_prefix = 5  # model_key, backend, endpoint_url, norm, word
-
-            if n < n_prefix + n_tail + 1:
-                continue  # too short to reconstruct
-
-            # Reconstruct: prefix is clean, raw_response is middle, tail is clean
-            data = {header[i]: row[i] for i in range(n_prefix)}
-            data[header[5]] = ','.join(row[n_prefix:-n_tail])   # raw_response
-            data[header[6]] = row[-n_tail]                       # cleaned_text
-            data[header[7]] = row[-n_tail + 1]                   # cleaned_rating
-            data[header[8]] = row[-n_tail + 2]                   # temperature
-            data['attempt_type'] = (
-                ATTEMPT_CODE_MAP.get(row[-1], 'zero_shot') if has_attempt
-                else 'zero_shot'
-            )
-            recovered.append(data)
-
-    n_recovered = len(recovered)
-    if recovered:
-        df = pd.concat([df, pd.DataFrame(recovered)], ignore_index=True)
-
-    n_lost = n_file_lines - n_pass1 - n_recovered
-    print(f"    Recovered {n_pass1:,} standard + {n_recovered:,} reconstructed"
-          f" ({n_lost:,} unrecoverable from multi-line fields) = {len(df):,} total")
+    n_unused = n_rows - n_pass1 - n_long
+    if n_unused != len(unrecognised):
+        raise ValueError(f"{filepath}: {n_rows:,} rows, {n_pass1:,} + {n_long:,} read,"
+                         f" {len(unrecognised):,} listed as unrecognised")
+    layout_text = ', '.join(f"{lay or 'unrecognised'}/{n} fields: {c:,}"
+                            for (n, lay), c in sorted(counts.items(), key=lambda kv: (kv[0][0], str(kv[0][1]))))
+    print(f"    {os.path.basename(filepath)}: {n_pass1:,} rows in Pass 1 + {n_long:,} in Pass 2"
+          f" = {len(df):,} of {n_rows:,} rows ({layout_text})")
     return df
+
+
+def assert_numeric_temperature(df, label):
+    """
+    Fail if any cleaned row has a temperature that is not a number.
+
+    The temperature is the last field that all raw layouts share.  A text
+    value or a missing value in it means that the columns of the row are
+    shifted, i.e. the raw row was read with the wrong layout, and that its
+    rating is not the model's answer.
+    """
+    temperature = pd.to_numeric(df['temperature'], errors='coerce')
+    bad = df[temperature.isna()]
+    if len(bad):
+        examples = bad['temperature'].astype(str).value_counts().head(5).to_dict()
+        raise AssertionError(
+            f"{label}: {len(bad):,} of {len(df):,} cleaned rows have a non-numeric temperature"
+            f" (most frequent values: {examples}). The columns of these rows are shifted.")
+
+
+def write_unrecognised_rows(path=None):
+    """Write the raw rows that fit no known layout (possibly none) to a CSV file."""
+    path = path or UNRECOGNISED_ROWS_FILE
+    pd.DataFrame(UNRECOGNISED_ROWS, columns=['file', 'line', 'n_fields', 'row']).to_csv(path, index=False)
+    return len(UNRECOGNISED_ROWS)
 
 
 def load_norm_scales():
@@ -180,14 +344,57 @@ def load_norm_scales():
         print(f"Error loading scales: {e}")
     return scales
 
+# Order in which the raw files of one model and condition are concatenated.
+# The order matters: the cap keeps the first valid ratings per word in this
+# order (five for stochastic, one for deterministic files), and it sets the
+# row and column order of the cleaned files.  glob returns directory order,
+# which differs between machines; this list is the order in which the
+# published cleaned files were built.  A file that is not listed is read after
+# the listed files of its group, in alphabetical order.
+RAW_FILE_ORDER = [
+    # deterministic
+    'falcon_h1_34b_it_offline_temp0.0.csv', 'falcon_h1_34b_it_vllm_batched.csv',
+    'gemma27b_vllm_batched.csv',
+    'gptoss_120b_vllm_batched.csv', 'gptoss_120b_offline_temp0.0.csv',
+    'gptoss_20b_vllm_batched.csv', 'gptoss_20b_offline_temp0.0.csv',
+    'granite_4_small_offline_temp0.0.csv', 'granite_4_small_vllm_batched.csv',
+    'mistral24b_offline_temp0.0.csv', 'mistral24b_vllm_batched.csv',
+    'olmo3_32b_it_offline_temp0.0.csv', 'olmo3_32b_it_vllm_batched.csv',
+    'phi_4_offline_temp0.0.csv', 'phi_4_vllm_batched.csv',
+    'qwen32b_offline_temp0.0.csv', 'qwen32b_vllm_batched.csv',
+    'qwen3_235b_it_offline_temp0.0.csv', 'qwen3_235b_it_vllm_batched.csv',
+    # stochastic
+    'falcon_h1_34b_it_vllm_batched_hitemp_shard0of1.csv', 'falcon_h1_34b_it_offline_temp1.0.csv',
+    'falcon_h1_34b_it_vllm_batched_hitemp.csv',
+    'gemma27b_vllm_batched_hitemp.csv',
+    'gptoss_120b_vllm_batched_hitemp.csv', 'gptoss_120b_offline_temp1.0.csv',
+    'gptoss_20b_offline_temp1.0.csv', 'gptoss_20b_vllm_batched_hitemp.csv',
+    'granite_4_small_vllm_batched_hitemp.csv', 'granite_4_small_offline_temp1.0.csv',
+    'mistral24b_vllm_batched_hitemp.csv', 'mistral24b_offline_temp1.0.csv',
+    'olmo3_32b_it_offline_temp1.0.csv', 'olmo3_32b_it_vllm_batched_hitemp.csv',
+    'phi_4_offline_temp1.0.csv', 'phi_4_vllm_batched_hitemp.csv',
+    'qwen32b_vllm_batched_hitemp.csv', 'qwen32b_offline_temp1.0.csv',
+    'qwen3_235b_it_vllm_batched_hitemp.csv', 'qwen3_235b_it_offline_temp1.0.csv',
+]
+
+
+def raw_file_sort_key(path):
+    """Sort key that puts raw files in RAW_FILE_ORDER, unlisted files after them by name."""
+    name = os.path.basename(path)
+    if name in RAW_FILE_ORDER:
+        return (0, RAW_FILE_ORDER.index(name), name)
+    return (1, 0, name)
+
+
 def get_file_groups(directory):
     """
     Scans directory and groups files by (Model, Condition).
     Condition: 'stochastic' (hitemp/temp>0) or 'deterministic' (std/temp=0).
     Handles multiple file formats: sharded, batched, and offline.
+    The files of a group are listed in RAW_FILE_ORDER.
     """
     groups = defaultdict(list)
-    files = glob.glob(os.path.join(directory, "*.csv"))
+    files = sorted(glob.glob(os.path.join(directory, "*.csv")), key=raw_file_sort_key)
     
     print(f"Scanning {len(files)} files in {directory}...")
     
@@ -244,53 +451,6 @@ def count_numbers_in_response(text):
     # We only care if > 1 to detect verbose ranting that includes multiple ratings
     return len(nums)
 
-# Regex for number extraction
-NUM_RE = re.compile(r"[-+]?\d*\.\d+|\d+")
-
-def smart_parse_rating(raw_response: str, original_rating: str) -> str:
-    """
-    Re-parse rating from raw_response using smarter logic for reasoning models.
-    
-    Order of extraction:
-    1. Look for 'assistantfinal{N}' or 'final{N}' pattern (GPT-OSS reasoning models)
-    2. Look for explicit patterns like 'rating: N', 'I rate N', 'answer: N'
-    3. Look for number on the very last line (common in GPT-OSS verbose outputs)
-    4. If multiple numbers, take the LAST one
-    5. If single number, use it
-    6. Fall back to original rating or NO_NUMBER_FOUND
-    """
-    if not isinstance(raw_response, str):
-        return original_rating
-    
-    raw = raw_response.strip()
-    
-    # Try 1: Look for "assistantfinal{N}" or "final{N}" pattern (reasoning models)
-    final_pattern = re.search(r'(?:assistant)?final\s*(\d+(?:\.\d+)?)', raw, re.IGNORECASE)
-    if final_pattern:
-        return final_pattern.group(1)
-    
-    # Try 2: Look for patterns like "rating: 3" or "I rate 4" or "answer: 5"
-    explicit_pattern = re.search(r'(?:rating|rate|answer|respond|say)[:\s]+(\d+(?:\.\d+)?)', raw, re.IGNORECASE)
-    if explicit_pattern:
-        return explicit_pattern.group(1)
-        
-    # Try 3: Look for number on the very last line (common in GPT-OSS)
-    # Matches: newline + optional whitespace + number + optional whitespace + end of string
-    last_line_pattern = re.search(r'\n\s*(\d+(?:\.\d+)?)\s*$', raw)
-    if last_line_pattern:
-        return last_line_pattern.group(1)
-    
-    # Try 4: Find all numbers - if multiple, take the LAST one (likely the answer)
-    all_nums = NUM_RE.findall(raw)
-    if len(all_nums) > 1:
-        return all_nums[-1]  # Last number is usually the final answer
-    elif len(all_nums) == 1:
-        return all_nums[0]
-    
-    # Fall back to original rating if we can't extract
-    return original_rating if original_rating else "NO_NUMBER_FOUND"
-
-
 def analyze_and_clean_group(model, condition, file_paths, scales, vocab_list):
     """
     Process one group: Merge -> Clean -> Metric Calc -> Deduplicate -> Save.
@@ -298,14 +458,12 @@ def analyze_and_clean_group(model, condition, file_paths, scales, vocab_list):
     vocab_size = len(vocab_list)
     print(f"\n--- Processing {model} [{condition}] ({len(file_paths)} files) ---")
     
+    # A file that cannot be read stops the run: skipping it would silently
+    # remove its ratings from the cleaned data.
     dfs = []
     for f in file_paths:
-        try:
-            df = read_raw_csv_robust(f)
-            dfs.append(df)
-        except Exception as e:
-            print(f"Error reading {f}: {e}")
-            
+        dfs.append(read_raw_csv_robust(f))
+
     if not dfs:
         return None
 
@@ -321,67 +479,23 @@ def analyze_and_clean_group(model, condition, file_paths, scales, vocab_list):
     
     # Verbose Check (Raw response has multiple numbers?)
     if 'raw_response' in full_df.columns:
-        # We assume raw_response extraction already happened but let's check content
-        # Actually, the user asked "how many raw responses contain more than one number".
-        # This implies we scan 'raw_response' column.
         full_df['num_count'] = full_df['raw_response'].astype(str).apply(count_numbers_in_response)
         full_df['is_verbose'] = full_df['num_count'] > 1
     else:
         full_df['is_verbose'] = False
 
-    # Validation: Parse Errors
-    # We expect 'cleaned_rating' to exist from the generation script, or 'rating'?
-    # Usually the generation script outputs 'cleaned_rating' alongside 'raw_response'.
-    if 'cleaned_rating' not in full_df.columns:
-        # Try to use rating or create valid mask
-        full_df['cleaned_rating'] = np.nan
-        
-    full_df['cleaned_rating'] = full_df['cleaned_rating'].astype(str)
-    
-    # Smart re-parse: Apply improved parsing logic to extract correct rating from verbose responses
-    # This handles reasoning models (like GPT-OSS) that output "analysisWe...assistantfinal3"
-    # Only apply to GPT-OSS models which use reasoning chains
-    if 'raw_response' in full_df.columns and 'gptoss' in model.lower():
-        full_df['cleaned_rating'] = full_df.apply(
-            lambda row: smart_parse_rating(str(row.get('raw_response', '')), str(row.get('cleaned_rating', ''))),
-            axis=1
-        ).astype(str)
-    
-    # Handle Qwen models: strip <think>...</think> blocks and re-parse if needed
-    # This mirrors the adapter's strip_think_tags behavior
-    if 'raw_response' in full_df.columns and 'qwen' in model.lower():
-        THINK_RE = re.compile(r'<think>.*?</think>', re.DOTALL | re.IGNORECASE)
-        
-        def qwen_parse(row):
-            raw = str(row.get('raw_response', ''))
-            original_rating = str(row.get('cleaned_rating', ''))
-            
-            # Strip think tags
-            cleaned_raw = THINK_RE.sub('', raw).strip()
-            
-            # If the stripped output is just a number, use it
-            if cleaned_raw and cleaned_raw.replace('.', '').replace('-', '').isdigit():
-                return cleaned_raw
-            
-            # Otherwise, use smart_parse_rating on the cleaned response
-            return smart_parse_rating(cleaned_raw, original_rating)
-        
-        full_df['cleaned_rating'] = full_df.apply(qwen_parse, axis=1).astype(str)
-        
-    # Ensure strict string typing for .str accessor compatibility
-    full_df['cleaned_rating'] = full_df['cleaned_rating'].astype(str)
-    
-    # Define error codes
-    error_mask = (
-        (full_df['cleaned_rating'] == 'NO_NUMBER_FOUND') |
-        (full_df['cleaned_rating'] == 'PARSE_ERROR') | 
-        (full_df['cleaned_rating'].str.contains('EXCEPTION', na=False)) |
-        (full_df['cleaned_rating'] == 'nan') |
-        (full_df['cleaned_rating'] == '')
-    )
-    
-    full_df['rating_val'] = pd.to_numeric(full_df['cleaned_rating'], errors='coerce')
+    # Rating: the number each response states, or the reason why it states none.
+    # A response text is parsed once, however many rows hold it.
+    extracted = {raw: extract_rating(raw) for raw in full_df['raw_response'].dropna().unique()}
+    no_response = extract_rating(None)
+    ratings = [extracted.get(raw, no_response) for raw in full_df['raw_response']]
+    full_df['rating_val'] = pd.Series([rating for rating, _ in ratings], index=full_df.index, dtype='float64')
+    full_df['invalid_reason'] = [reason for _, reason in ratings]
     valid_numeric_mask = full_df['rating_val'].notna()
+    extracted_rows = valid_numeric_mask.sum()
+    # Rows without a rating, by norm and reason (the valence poles are counted here,
+    # before they are combined)
+    reason_counts = full_df[~valid_numeric_mask].groupby(['norm', 'invalid_reason']).size()
 
     # Combine bipolar valence: valence_mohammad = positive - negative
     # Both poles were collected as 0-3 unipolar ratings; their difference yields
@@ -404,22 +518,14 @@ def analyze_and_clean_group(model, condition, file_paths, scales, vocab_list):
         ).drop(columns=['__rep'])
         bipolar_df['norm'] = 'valence_mohammad'
         bipolar_df['rating_val'] = bipolar_df['bipolar_val']
-        bipolar_df['cleaned_rating'] = bipolar_df['bipolar_val'].astype(str)
         bipolar_df = bipolar_df.drop(columns=['bipolar_val'])
-        # Remove ALL rows with positive/negative pole norms (including parse errors)
+        # Remove ALL rows with positive/negative pole norms (including those without a rating)
         all_pos_mask = (full_df['norm'] == 'valence_mohammad_positive')
         all_neg_mask = (full_df['norm'] == 'valence_mohammad_negative')
         full_df = pd.concat(
             [full_df[~all_pos_mask & ~all_neg_mask], bipolar_df], ignore_index=True
         )
         valid_numeric_mask = full_df['rating_val'].notna()
-        error_mask = (
-            (full_df['cleaned_rating'] == 'NO_NUMBER_FOUND') |
-            (full_df['cleaned_rating'] == 'PARSE_ERROR') |
-            (full_df['cleaned_rating'].str.contains('EXCEPTION', na=False)) |
-            (full_df['cleaned_rating'] == 'nan') |
-            (full_df['cleaned_rating'] == '')
-        )
         print(f"  Combined valence: {len(bipolar_df)} bipolar rows → norm='valence_mohammad'")
     else:
         if pos_mask.any() or neg_mask.any():
@@ -443,13 +549,13 @@ def analyze_and_clean_group(model, condition, file_paths, scales, vocab_list):
 
     if scales:
         full_df['is_outlier'] = full_df.apply(check_outlier, axis=1)
+    full_df.loc[full_df['is_outlier'], 'invalid_reason'] = 'out_of_scale'
 
-    # Error Distribution Analysis
-    # Get unique errors from rows that are NOT valid numeric
-    invalid_rows = full_df[~valid_numeric_mask]
-    # We want to see what strings are in 'cleaned_rating' for these failures
-    # Convert to string to handle mixed types safely
-    error_counts = invalid_rows['cleaned_rating'].astype(str).value_counts().head(20).to_dict()
+    # Rows by norm and reason, before the cap ('valid': a rating on the scale)
+    reason_counts = pd.concat([
+        reason_counts,
+        full_df[valid_numeric_mask].groupby(['norm', 'invalid_reason']).size().rename(index={'': 'valid'}, level='invalid_reason'),
+    ]).sort_index()
 
     # 3. Aggregating Pre-Deduplication Stats
     stats = {
@@ -458,76 +564,37 @@ def analyze_and_clean_group(model, condition, file_paths, scales, vocab_list):
         'files': len(file_paths),
         'raw_rows': total_raw_rows,
         'verbose_responses': full_df['is_verbose'].sum(),
-        'parse_errors': error_mask.sum(),
+        'parse_errors': total_raw_rows - extracted_rows,
         'valid_numeric': valid_numeric_mask.sum(),
         'outliers': full_df['is_outlier'].sum(),
-        'error_distribution': error_counts
+        'error_distribution': reason_counts.groupby(level='invalid_reason').sum().drop('valid', errors='ignore').to_dict(),
+        'reason_counts': reason_counts,
     }
 
     # 4. Selection Logic
     
-    # Define "Garbage Row"
-    # Filter out rows where raw_response is effectively empty AND cleaned_rating has no number
-    
-    def is_garbage(row):
-        # Check raw response emptiness
-        raw = str(row.get('raw_response', '')).strip()
-        is_raw_empty = (raw == '' or raw == 'nan')
-        
-        # Check cleaned rating validity
-        rating = str(row.get('cleaned_rating', ''))
-        is_clean_invalid = ('NO_NUMBER' in rating or 'ERROR' in rating or 'nan' == rating or '' == rating)
-        
-        return is_raw_empty and is_clean_invalid
-    
-    # We can use mask for speed
-    # conditions: raw_response is null/empty AND cleaned_rating is null/error
-    
+    # Rows without a response and without a rating are not kept
     raw_response_missing = full_df['raw_response'].isna() | (full_df['raw_response'].astype(str).str.strip() == '')
-    
-    # reusing error_mask from earlier (defined as NO_NUMBER | PARSE_ERROR | EXCEPTION | nan | '')
-    # error_mask is defined around lines 147-153
-    
-    garbage_mask = raw_response_missing & error_mask
-    
+    garbage_mask = raw_response_missing & ~valid_numeric_mask
+
     # Filter
     final_df = full_df[~garbage_mask].copy()
-    
-    expected_reps = 1 if condition == 'deterministic' else 5
-    
-    # 0 = Best (Valid Not Outlier), 1 = Valid Outlier, 2 = Error
-    def get_quality_score(row):
-        val = row['rating_val']
-        if pd.notna(val) and not row['is_outlier']: return 0
-        if pd.notna(val) and row['is_outlier']: return 1
-        return 2
 
-    # Vectorized approach for speed
+    # 0 = rating on the scale, 1 = rating not on the scale, 2 = no rating
     qual_scores = pd.Series(2, index=final_df.index)
-    # Re-compute masks on final_df
     final_valid = final_df['rating_val'].notna()
     final_outlier = final_df['is_outlier']
-    
     qual_scores[final_valid & final_outlier] = 1
     qual_scores[final_valid & ~final_outlier] = 0
     final_df['__quality_score'] = qual_scores
 
     # 5. Post-Deduplication Metrics & Completeness Checks
     norm_metrics = {}
-    missing_items = [] 
-    
-    # Deterministic: Valid Rating + Not Outlier + Non-Empty Raw + Only 1 Number in Raw
-    # Stochastic: Valid Rating + Not Outlier (At least 5 reps)
-    
-    # Base "Good" = Valid Numeric AND Not Outlier (Quality Score 0)
-    base_valid = (final_df['__quality_score'] == 0)
-    
-    if condition == 'deterministic':
-        final_df['is_effective_valid'] = base_valid
-        target_reps = 1
-    else:
-        final_df['is_effective_valid'] = base_valid
-        target_reps = 5
+    missing_items = []
+
+    # A row is effectively valid if it has a rating on the scale of its norm
+    final_df['is_effective_valid'] = (final_df['__quality_score'] == 0)
+    target_reps = 1 if condition == 'deterministic' else 5
 
     # --- CAP to target_reps valid rows per (word, norm) ---
     # Keep first N effectively valid rows per (word, norm) in file order
@@ -619,27 +686,26 @@ def analyze_and_clean_group(model, condition, file_paths, scales, vocab_list):
     # Add explicit model column for downstream analysis
     final_df['model'] = model
     
-    # --- REDUCE FILE SIZE FOR VERBOSE MODELS ---
-    # For GPT-OSS models (120b, 20b), the raw thinking trace is massive (GBs).
-    # If we successfully extracted a valid rating, we don't need the full text anymore.
-    # We ONLY drop it if 'rating_val' is valid (not NaN), preserving it for failure analysis.
-    if 'gptoss' in model.lower() and 'raw_response' in final_df.columns:
-        # Create mask: Is GPT-OSS AND has valid rating
-        cleanable_mask = final_df['rating_val'].notna()
-        count_cleaned = cleanable_mask.sum()
-        if count_cleaned > 0:
-            print(f"   -> Optimizing file size: Truncating verbose text for {count_cleaned} valid rows...")
-            # Set raw_response to a placeholder for valid rows
-            final_df.loc[cleanable_mask, 'raw_response'] = "[VERBOSE_CLEANED]"
-    
-    # Drop helper cols
-    output_cols = [c for c in final_df.columns if not c.startswith('__')]
-    save_df = final_df[output_cols]
-    
+    # --- REDUCE FILE SIZE ---
+    # A response in the channel format holds the reasoning before the answer.
+    # Where it gave a rating, the text is replaced by a placeholder; it is kept
+    # for rows without a rating.
+    cleanable_mask = final_df['rating_val'].notna() & final_df['raw_response'].astype(str).str.contains(FINAL_MARKER, regex=False)
+    if cleanable_mask.any():
+        print(f"   -> Optimizing file size: Truncating verbose text for {cleanable_mask.sum()} valid rows...")
+        final_df.loc[cleanable_mask, 'raw_response'] = "[VERBOSE_CLEANED]"
+
+    # The address of the generation server is not part of the cleaned data
+    final_df['endpoint_url'] = ''
+
+    save_df = final_df[OUTPUT_COLUMNS]
+
     os.makedirs(os.path.join(CLEAN_DATA_DIR, condition), exist_ok=True)
     out_filename = f"{model}_{condition}.csv"
     out_path = os.path.join(CLEAN_DATA_DIR, condition, out_filename)
     
+    assert_numeric_temperature(save_df, f"{model} [{condition}]")
+
     save_df.to_csv(out_path, index=False)
     print(f"Saved cleaned data to {out_path} ({len(save_df)} rows)")
     
@@ -667,6 +733,7 @@ def main():
     print(f"Found {len(groups)} Model-Condition pairs.")
     
     all_summaries = []
+    reason_tables = []
 
     csv_report_file = REPORT_FILE.replace(".txt", ".csv")
     csv_cols = ['model', 'condition', 'norm', 
@@ -696,6 +763,10 @@ def main():
                 continue
                 
             stats, norm_metrics, missing_items = res
+            reason_table = stats['reason_counts'].rename('rows').reset_index()
+            reason_table.insert(0, 'condition', condition)
+            reason_table.insert(0, 'model', model)
+            reason_tables.append(reason_table)
 
             # Collect data for CSV summary
             for norm, m in norm_metrics.items():
@@ -747,16 +818,13 @@ def main():
             report.write(f"  Input Files: {stats['files']}\n")
             report.write(f"  Raw Rows: {stats['raw_rows']:,}\n")
             report.write(f"  Raw Verbose Responses (>1 number): {stats['verbose_responses']:,}\n")
-            report.write(f"  Raw Parse Errors: {stats['parse_errors']:,}\n")
+            report.write(f"  Raw Rows Without a Stated Answer: {stats['parse_errors']:,}\n")
             report.write(f"  Raw Outliers: {stats['outliers']:,}\n")
-            
-            # Print Error Distribution
-            if 'error_distribution' in stats and stats['error_distribution']:
-                report.write("\n  --- Top Unique Errors (Invalid Ratings) ---\n")
-                for err_str, count in stats['error_distribution'].items():
-                    # Truncate very long error strings just in case
-                    display_str = (err_str[:75] + '..') if len(err_str) > 75 else err_str
-                    report.write(f"    {display_str:<80} : {count:,}\n")
+
+            if stats['error_distribution']:
+                report.write("\n  --- Raw rows without a valid rating, by reason ---\n")
+                for reason in INVALID_REASONS:
+                    report.write(f"    {reason:<20} : {stats['error_distribution'].get(reason, 0):,}\n")
             
             report.write("\n  --- Norm Statistics (Cleaned Data & Completeness) ---\n")
             # Table Header
@@ -777,6 +845,16 @@ def main():
 
     # Summary CSV already saved incrementally
     print(f"Summary statistics saved incrementally to {csv_report_file}")
+
+    # Raw rows by model, condition, norm and reason ('valid' or one of INVALID_REASONS),
+    # before the cap; the two valence poles are listed next to their combination
+    if reason_tables:
+        pd.concat(reason_tables, ignore_index=True).to_csv(REASONS_FILE, index=False)
+        print(f"Rows by reason saved to {REASONS_FILE}")
+
+    n_unrecognised = write_unrecognised_rows()
+    print(f"Raw rows that fit no known layout (not used): {n_unrecognised:,}"
+          f" (listed in {UNRECOGNISED_ROWS_FILE})")
 
     print(f"\nPipeline Complete. Report saved to {REPORT_FILE}")
 

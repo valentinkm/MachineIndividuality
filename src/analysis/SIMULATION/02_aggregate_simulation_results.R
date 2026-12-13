@@ -38,6 +38,9 @@ for (f in sim_files) {
     # Load Sim Data
     sim_data <- fread(f)
     n_sims <- nrow(sim_data)
+    if ("fit_converged" %in% names(sim_data) && !all(sim_data$fit_converged)) {
+        stop(paste("Simulation file contains fits that failed their convergence check:", f))
+    }
 
     # Get Real Variance
     if (!norm_name %in% real_params$norm) {

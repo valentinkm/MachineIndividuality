@@ -49,6 +49,15 @@ if (length(specific_files) > 0) {
     message("  🗑️  Deleted individual specific files.")
 }
 
+# Convergence diagnostics written by 02_lmm_per_norm_full_server.R
+FILE_CHECKS <- file.path(INPUT_DIR, "lmm_fit_checks.csv")
+check_files <- list.files(INPUT_DIR, pattern = "^fitcheck_.*\\.csv$", full.names = TRUE)
+if (length(check_files) > 0) {
+    fwrite(rbindlist(lapply(check_files, fread), fill = TRUE), FILE_CHECKS)
+    message(paste("  ✅ Merged", length(check_files), "convergence check files to:", FILE_CHECKS))
+    invisible(file.remove(check_files))
+}
+
 # 1. Load Consolidated Data
 message("▶ Loading data...")
 if (!file.exists(FILE_GLOBAL) || !file.exists(FILE_SPECIFIC)) {
@@ -57,6 +66,18 @@ if (!file.exists(FILE_GLOBAL) || !file.exists(FILE_SPECIFIC)) {
 
 df_global <- fread(FILE_GLOBAL)
 df_specific <- fread(FILE_SPECIFIC)
+
+# Every norm in the results table must have a passed convergence check.
+if (file.exists(FILE_CHECKS)) {
+    df_checks <- fread(FILE_CHECKS)
+    unchecked <- setdiff(df_global$norm, df_checks[converged == TRUE, norm])
+    if (length(unchecked) > 0) {
+        stop(paste("❌ No passed convergence check for:", paste(unchecked, collapse = ", ")))
+    }
+    message(paste("  ✅ Convergence checks passed for all", nrow(df_global), "norms."))
+} else {
+    stop(paste("❌ Convergence check file not found:", FILE_CHECKS))
+}
 
 # 2. Prepare for Plotting
 # We want to stack: Trait + Residual (Global) + Bias^2 + Idiosyncrasy (Specific)

@@ -19,6 +19,15 @@ suppressPackageStartupMessages({
     library(methods)
 })
 
+# Same REML fitting routine as the main analysis (moment start, BOBYQA,
+# refinement + convergence check); see LMM/lmm_fit.R.
+SCRIPT_DIR <- dirname(sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE)[1]))
+source(file.path(SCRIPT_DIR, "..", "LMM", "lmm_fit.R"))
+
+# Seeds: iteration i uses set.seed(SEED_BASE + i) with R's default generators,
+# so every iteration is reproducible on its own and independent of n_cores.
+SEED_BASE <- 42L
+
 # --- Args ---
 args <- commandArgs(trailingOnly = TRUE)
 target_norm <- NULL
@@ -142,11 +151,12 @@ batch_size <- n_cores
 n_batches <- ceiling(n_sim / batch_size)
 
 message(paste("\n▶ Starting", n_sim, "Full Parametric Bootstrap iterations (", n_cores, "cores,", n_batches, "batches )..."))
+message(paste0("   Seeds: set.seed(", SEED_BASE, " + i) for i = 1..", n_sim, "; RNGkind = ", paste(RNGkind(), collapse = " / ")))
 
 run_one_sim <- function(i) {
     tryCatch(
         {
-            set.seed(42 + i)
+            set.seed(SEED_BASE + i)
 
             # A. Draw FRESH random effects (the key difference from conditional sim)
             u_word_new <- rnorm(n_words, mean = 0, sd = sd_word)
@@ -163,11 +173,18 @@ run_one_sim <- function(i) {
                 u_model_new[model_idx] +
                 epsilon
 
-            # C. Fit Model
-            fit <- lmer(y_simulated ~ 1 + (1 | word) + (1 | model) + (1 | word:model),
-                data = local_df,
-                control = lmerControl(optimizer = "bobyqa", calc.derivs = FALSE)
+            # C. Fit Model (same routine and convergence check as the real fits)
+            res <- fit_crossed_reml(y_simulated ~ 1 + (1 | word) + (1 | model) + (1 | word:model),
+                data = local_df, data_name = "local_df", verbose = FALSE
             )
+            fit <- res$model
+            if (!isTRUE(res$checks$converged)) {
+                message(paste("  ⚠ Sim", i, "failed its convergence check:", res$checks$message))
+            }
+            if (res$checks$weak_moves > 0) {
+                message(paste0("  ℹ Sim ", i, ": a near-zero variance parameter was moved to a better point ",
+                    res$checks$weak_moves, " time(s) during the convergence check"))
+            }
 
             # D. Extract Variance Components
             vc <- as.data.frame(VarCorr(fit))
@@ -192,6 +209,10 @@ run_one_sim <- function(i) {
             names(model_vars) <- c("model", "var_idio_sim")
             model_vars$sim_id <- i
             model_vars$global_inter_sim <- v_i_global
+            model_vars$seed <- SEED_BASE + i
+            model_vars$fit_converged <- isTRUE(res$checks$converged)
+            model_vars$reml_crit <- res$checks$crit_final
+            model_vars$weak_moves <- res$checks$weak_moves
 
             return(model_vars)
         },
@@ -222,7 +243,18 @@ if (n_cores > 1) {
     }
 }
 
-all_results <- all_results[!sapply(all_results, is.null)]
+# mclapply returns a try-error (not NULL) when a worker dies, e.g. out of memory
+is_bad <- sapply(all_results, function(r) is.null(r) || inherits(r, "try-error"))
+all_results <- all_results[!is_bad]
 final_results <- do.call(rbind, all_results)
 write.csv(final_results, OUT_FILE, row.names = FALSE)
 message(paste("\n✅ Saved detailed simulation results:", OUT_FILE))
+
+# Make incomplete or unverified runs visible: exit non-zero.
+n_done <- length(unique(final_results$sim_id))
+n_unconverged <- length(unique(final_results$sim_id[!final_results$fit_converged]))
+message(paste("   Iterations completed:", n_done, "of", n_sim, "| failed convergence check:", n_unconverged))
+if (n_done < n_sim || n_unconverged > 0) {
+    message("❌ Simulation incomplete or with unverified fits (see messages above).")
+    quit(save = "no", status = 1)
+}
